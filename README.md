@@ -18,9 +18,18 @@ implied = round( tvl_usd × category multiple × (1 + clamp(change_7d, -50, 150)
                  × (0.55 + min(age_days, 1460) / 1460 × 0.45) )
 ```
 
-- **Category multiple** — the median market-cap / TVL of the live-token protocols in that
-  category (at least 3 of them), otherwise the whole market median of 0.2138, clamped to
-  [0.05, 1]. The multiples are computed from the snapshot at run time.
+- **Category multiple** — the trimmed, TVL-weighted median market-cap / TVL of the
+  live-token protocols in that category (at least 3 of them), otherwise the whole market
+  median of 0.2042, exchanges set aside, clamped to [0.05, 1]. The outer quarters are cut
+  away first, so one dominant protocol with an extreme ratio cannot set the price, and the
+  middle is weighted by TVL, so the protocols that hold the category's money decide it.
+  The multiples are computed from the snapshot at run time.
+- **Chain spread** — each row's multiple is lifted by 3% for every chain beyond the first
+  the protocol runs on (up to 5 extra chains), so a protocol live on several chains scores
+  higher than a single-chain one with the same TVL.
+- **Category momentum** — each row's multiple is lifted by half its category's TVL-weighted
+  seven-day change, so a category holding TVL lifts its pre-token members a little and a
+  category losing TVL cuts them; a thin category takes the market's momentum.
 - **Growth** — the 7-day TVL change, clamped to [-50, 150]%, weighted 0.6.
 - **Maturity** — the age since the protocol was first listed, the best record of how long it
   has run with no token; an unlisted age uses 365 days.
@@ -39,10 +48,13 @@ row for its model breakdown and its farm plan.
 
 ## The farm plan
 
-Every row carries 8 steps: a fresh wallet, a first deposit sized to the protocol's TVL tier,
+Every row carries 9 steps: a fresh wallet, a first deposit sized to the protocol's TVL tier,
 a second complementary action, a weekly qualifying action, a conditional step for fast
-growers and young protocols, a hold period, a claim step that names the protocol's own
-points page, and a farm log. Each step states its cost and its time.
+growers and young protocols, a hold period that names how many chains the position spans,
+a claim step that names the protocol's own points page on its main chain, a farm log that
+records the rank the radar gave the protocol when the farm started, and a final step that
+spreads the farm to a second chain when the protocol runs on one (or watches the category
+for a second protocol when it does not). Each step states its cost and its time.
 
 ## Run it
 

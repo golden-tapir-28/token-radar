@@ -6,22 +6,25 @@
 // the snapshot can see. Live-token protocols are kept apart and shown as the market's own values, never
 // mixed into the ranked board.
 //
-// Implied value is a comparable-companies estimate, built only from the snapshot's own figures:
+// Implied value is a comparable-companies estimate, built only from the snapshot's own figures. The
+// price the market puts on one dollar of TVL in a category is read off the live-token protocols in
+// that category, but read carefully: the outer quarters of their market-cap / TVL ratios are cut away
+// first, so one dominant protocol with an extreme ratio cannot set the price, and the middle is
+// weighted by TVL, so the protocols that actually hold the category's money decide it. A category
+// with fewer than three live protocols falls back to the same trimmed, TVL-weighted median of the
+// whole market, exchanges set aside (they are not DeFi protocols and the board already sets them
+// apart). That base multiple is then adjusted for two things the snapshot itself records about the
 //
-//   category multiple = the median market-cap / TVL of the live-token protocols in the same category
-//                         (at least three of them; otherwise the whole market's median), clamped to
-//                         [0.05, 1.00]. It is what the market already pays for one dollar of TVL in
-//                         this kind of protocol, so a category the market prices richly lifts its
-//                         pre-token members and a category it prices thinly lowers them.
-//   base              = tvl_usd x category multiple
+//   base              = tvl_usd x adjusted multiple
 //   growth            = clamp(change_7d, -50, 150) per cent
 //   growth multiplier = 1 + (growth / 100) x 0.6
 //   maturity          = 0.55 + min(age_days, 1460) / 1460 x 0.45   (age_days unknown: 365)
 //   implied           = max(1, round(base x growth multiplier x maturity))
 //
-// No protocol name is ever special-cased: the same function scores every row, and the category
-// multiples are computed from the snapshot itself at run time, so the model follows the data rather
-// than a hand-written list.
+// No protocol name is ever special-cased: the same function scores every row, and every multiple is
+// computed from the snapshot itself at run time, so the model follows the data rather than a
+// hand-written list. The dashboard recomputes a row from the same figures and checks the number the
+// board carries, so the page and the board are visibly the same arithmetic.
 
 /** The snapshot's protocol entry: exactly the ten fields the sealed input carries. */
 export interface SnapshotProtocol {
@@ -58,6 +61,15 @@ export interface ModelConstants {
   multiple_floor: number;
   multiple_cap: number;
   min_live_for_category: number;
+  /** Share of the outer ratios cut away before the category median is taken. */
+  trim_fraction: number;
+  /** Extra multiple per chain beyond the first, up to `chain_extra_cap` extra chains. */
+  chain_per_extra: number;
+  chain_extra_cap: number;
+  /** Share of the category's seven-day TVL change folded into its multiple. */
+  momentum_weight: number;
+  momentum_floor: number;
+  momentum_cap: number;
 }
 
 export const MODEL: ModelConstants = {
@@ -71,6 +83,12 @@ export const MODEL: ModelConstants = {
   multiple_floor: 0.05,
   multiple_cap: 1.0,
   min_live_for_category: 3,
+  trim_fraction: 0.25,
+  chain_per_extra: 0.03,
+  chain_extra_cap: 5,
+  momentum_weight: 0.5,
+  momentum_floor: -20,
+  momentum_cap: 60,
 };
 
 /** The model's version label: the dashboard names it and the rules quote it. */
@@ -117,6 +135,12 @@ export interface BoardRow {
     growth_multiplier: number;
     maturity_multiplier: number;
     age_days: number | null;
+    /** The category's base multiple before the chain and momentum adjustments. */
+    base_multiple: number;
+    /** The chain-spread adjustment folded into the row's multiple. */
+    chain_factor: number;
+    /** The category-momentum adjustment folded into the row's multiple. */
+    momentum_factor: number;
   };
   farm_steps: string[];
 }
@@ -199,6 +223,33 @@ function median(sorted: number[]): number {
   return sorted.length % 2 === 1 ? sorted[mid]! : (sorted[mid - 1]! + sorted[mid]!) / 2;
 }
 
+interface RatioPair {
+  ratio: number;
+  tvl: number;
+}
+
+/**
+ * A TVL-weighted median of market-cap / TVL ratios, after the outer quarters are cut away. The trim
+ * stops one dominant protocol with an extreme ratio from setting a category's price; the TVL weight
+ * makes the protocols that hold the category's money decide it. Falls back to the plain median when
+ * the TVL weights are all zero, and to NaN when there is nothing to take a median of.
+ */
+function trimmedTvlMedian(pairs: RatioPair[], trimFraction: number): number {
+  if (pairs.length === 0) return NaN;
+  const sorted = [...pairs].sort((a, b) => a.ratio - b.ratio);
+  const cut = Math.floor(sorted.length * trimFraction);
+  const kept = sorted.slice(cut, sorted.length - cut);
+  const use = kept.length > 0 ? kept : sorted;
+  const total = use.reduce((sum, p) => sum + p.tvl, 0);
+  if (total <= 0) return median(use.map((p) => p.ratio).sort((a, b) => a - b));
+  let acc = 0;
+  for (const p of use) {
+    acc += p.tvl;
+    if (acc >= total / 2) return p.ratio;
+  }
+  return use[use.length - 1]!.ratio;
+}
+
 /** Whether a protocol records no token at all. */
 export function isPreToken(p: SnapshotProtocol): boolean {
   return p.mcap_usd === null && p.gecko_id === null && p.symbol === null;
@@ -231,38 +282,75 @@ export function isRankable(p: SnapshotProtocol): boolean {
 }
 
 /**
- * The comparable multiples: for each category, the median market-cap / TVL of its live-token
- * protocols when at least `minLive` of them trade, otherwise the whole market's median. Clamped to
- * the model's floor and cap, so one thin category cannot set an absurd price.
+ * The comparable multiples and the category momentum, both read off the snapshot's live-token
+ * protocols. Each category's base multiple is the trimmed, TVL-weighted median of its live
+ * protocols' market-cap / TVL when at least `minLive` of them trade, otherwise the whole market's
+ * trimmed, TVL-weighted median, exchanges set aside (they are not DeFi protocols and the board
+ * Each category's momentum is half its live protocols' TVL-weighted seven-day change, clamped, so a
+ * category holding TVL lifts its pre-token members a little and a category losing TVL cuts them; a
+ * thin category takes the market's momentum. Both are clamped to the model's multiple floor and cap
+ * only after the row's own chain spread is folded in.
  */
-export function categoryMultiples(snapshot: Snapshot, model: ModelConstants = MODEL): { byCategory: Map<string, CategoryMultiple>; marketMedian: number } {
-  const byCategoryRatios = new Map<string, number[]>();
-  const allRatios: number[] = [];
+export function categoryStats(snapshot: Snapshot, model: ModelConstants = MODEL): {
+  byCategory: Map<string, CategoryMultiple>;
+  marketMedian: number;
+  momentumByCategory: Map<string, number>;
+  marketMomentum: number;
+} {
+  const byCategoryPairs = new Map<string, RatioPair[]>();
+  const allPairs: RatioPair[] = [];
+  const growthByCategory = new Map<string, { tvl: number; change: number }[]>();
+  const allGrowth: { tvl: number; change: number }[] = [];
   for (const p of snapshot.protocols) {
     if (isPreToken(p)) continue;
     if (p.mcap_usd === null || p.tvl_usd <= 0) continue;
     const ratio = p.mcap_usd / p.tvl_usd;
     if (!Number.isFinite(ratio) || ratio <= 0) continue;
-    allRatios.push(ratio);
+    const pair = { ratio, tvl: p.tvl_usd };
     const key = p.category ?? 'Other';
-    const list = byCategoryRatios.get(key);
-    if (list) list.push(ratio);
-    else byCategoryRatios.set(key, [ratio]);
+    const list = byCategoryPairs.get(key);
+    if (list) list.push(pair);
+    else byCategoryPairs.set(key, [pair]);
+    // The market's own median and momentum are the DeFi market's: exchanges are not DeFi
+    // protocols, they hold a large share of the TVL, and the board already sets them apart.
+    if (key !== 'CEX') allPairs.push(pair);
+    if (p.change_7d !== null && Number.isFinite(p.change_7d)) {
+      const g = { tvl: p.tvl_usd, change: p.change_7d };
+      if (key !== 'CEX') allGrowth.push(g);
+      const gl = growthByCategory.get(key);
+      if (gl) gl.push(g);
+      else growthByCategory.set(key, [g]);
+    }
   }
-  allRatios.sort((a, b) => a - b);
-  const marketMedian = median(allRatios);
-  const fallback = Number.isFinite(marketMedian) ? marketMedian : 0.2;
+  const marketMedianRaw = trimmedTvlMedian(allPairs, model.trim_fraction);
+  const marketMedian = Number.isFinite(marketMedianRaw) ? marketMedianRaw : 0.2;
+  const weightedMean = (list: { tvl: number; change: number }[]): number => {
+    const total = list.reduce((s, g) => s + g.tvl, 0);
+    if (total <= 0) return 0;
+    return list.reduce((s, g) => s + g.change * g.tvl, 0) / total;
+  };
+  const marketMomentumRaw = weightedMean(allGrowth);
+  const momentumFactor = (mean: number): number =>
+    1 + (Math.min(model.momentum_cap, Math.max(model.momentum_floor, mean)) / 100) * model.momentum_weight;
+  const marketMomentum = momentumFactor(marketMomentumRaw);
   const byCategory = new Map<string, CategoryMultiple>();
-  for (const [category, ratios] of byCategoryRatios) {
-    ratios.sort((a, b) => a - b);
-    const useCategory = ratios.length >= model.min_live_for_category;
-    const raw = useCategory ? median(ratios) : fallback;
-    // Rounded to four decimals here, so the dashboard's recomputation (which reads this same
-    // rounded multiple) lands on the exact implied value board.json carries.
-    const multiple = round4(Math.min(model.multiple_cap, Math.max(model.multiple_floor, raw)));
-    byCategory.set(category, { category, multiple, live_count: ratios.length, source: useCategory ? 'category median' : 'market median' });
+  const momentumByCategory = new Map<string, number>();
+  for (const [category, pairs] of byCategoryPairs) {
+    const useCategory = pairs.length >= model.min_live_for_category;
+    const raw = useCategory ? trimmedTvlMedian(pairs, model.trim_fraction) : marketMedian;
+    const multiple = round4(Math.min(model.multiple_cap, Math.max(model.multiple_floor, Number.isFinite(raw) ? raw : marketMedian)));
+    byCategory.set(category, { category, multiple, live_count: pairs.length, source: useCategory ? 'category median' : 'market median' });
+    const growth = growthByCategory.get(category);
+    const mean = growth && growth.length >= model.min_live_for_category ? weightedMean(growth) : marketMomentumRaw;
+    momentumByCategory.set(category, round4(momentumFactor(mean)));
   }
-  return { byCategory, marketMedian: round4(fallback) };
+  return { byCategory, marketMedian: round4(marketMedian), momentumByCategory, marketMomentum: round4(marketMomentum) };
+}
+
+/** How much a protocol's chain spread lifts its multiple: a little per extra chain, capped. */
+export function chainFactor(protocol: SnapshotProtocol, model: ModelConstants = MODEL): number {
+  const extra = Math.max(0, Math.min(protocol.chains.length - 1, model.chain_extra_cap));
+  return 1 + extra * model.chain_per_extra;
 }
 
 /** The three multipliers and the implied value one protocol gets under `model`. */
@@ -298,7 +386,7 @@ export interface BoardSummary {
 
 /** The protocols the board ranks, strongest first, with ranks 1..n. */
 export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): BoardRow[] {
-  const { byCategory, marketMedian } = categoryMultiples(snapshot, model);
+  const { byCategory, marketMedian, momentumByCategory, marketMomentum } = categoryStats(snapshot, model);
   const index = bySlug(snapshot.protocols);
   const chosen = new Map<string, SnapshotProtocol>();
   // The watchlist is the floor: every slug, even one the snapshot no longer carries (it cannot, but the
@@ -315,10 +403,15 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): B
 
   const scored = [...chosen.values()].map((p) => {
     const entry = byCategory.get(p.category ?? 'Other');
-    const multiple = entry ? entry.multiple : Math.min(model.multiple_cap, Math.max(model.multiple_floor, marketMedian));
+    const base = entry ? entry.multiple : Math.min(model.multiple_cap, Math.max(model.multiple_floor, marketMedian));
     const source = entry ? entry.source : 'market median';
+    const chain = chainFactor(p, model);
+    const momentum = momentumByCategory.get(p.category ?? 'Other') ?? marketMomentum;
+    // The row's multiple folds the chain spread and the category momentum into the base multiple,
+    // so the dashboard's one-line formula still reproduces the board exactly.
+    const multiple = round4(Math.min(model.multiple_cap, Math.max(model.multiple_floor, base * chain * momentum)));
     const { implied, growthPct, growthMult, maturityMult, age } = impliedValue(p, snapshot.as_of, multiple, model);
-    return { p, implied, growthPct, growthMult, maturityMult, age, multiple, source };
+    return { p, implied, growthPct, growthMult, maturityMult, age, multiple, source, base, chain, momentum };
   });
   scored.sort((a, b) => b.implied - a.implied || (a.p.slug < b.p.slug ? -1 : a.p.slug > b.p.slug ? 1 : 0));
   return scored.map((s, i) => ({
@@ -343,8 +436,11 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): B
       growth_multiplier: round4(s.growthMult),
       maturity_multiplier: round4(s.maturityMult),
       age_days: s.age,
+      base_multiple: round4(s.base),
+      chain_factor: round4(s.chain),
+      momentum_factor: round4(s.momentum),
     },
-    farm_steps: farmSteps(s.p, s.age).map(stepText),
+    farm_steps: farmSteps(s.p, s.age, i + 1).map(stepText),
   }));
 }
 
@@ -361,6 +457,11 @@ export function stepText(step: FarmStep): string {
 /** The first chain a protocol names, or a neutral phrase. */
 function chainOf(p: SnapshotProtocol): string {
   return p.chains.length > 0 ? p.chains[0]! : 'its main chain';
+}
+
+/** A second chain a protocol runs on, or null when it runs on only one. */
+function secondChainOf(p: SnapshotProtocol): string | null {
+  return p.chains.length > 1 ? p.chains[1]! : null;
 }
 
 /** How much capital one farm position needs, from the protocol's own TVL. */
@@ -428,15 +529,19 @@ function secondActionFor(p: SnapshotProtocol, capital: number, chain: string): s
 }
 
 /**
- * A protocol's farm plan: eight steps, each an action with a cost and a time. The plan is derived
- * from the protocol's own record (category, chains, TVL, age, growth), never from a hand-written list
- * of names, and every step names what it costs and how long it takes.
+ * A protocol's farm plan: nine steps, each an action with a cost and a time. The plan is derived
+ * from the protocol's own record (category, chains, TVL, age, growth, and the rank the radar gives
+ * it), never from a hand-written list of names, and every step names what it costs and how long it
+ * takes. The first steps set the position up; the last step spreads it to a second chain when the
+ * protocol runs on one, or watches the category for a second protocol when it does not.
  */
-export function farmSteps(p: SnapshotProtocol, age: number | null): FarmStep[] {
+export function farmSteps(p: SnapshotProtocol, age: number | null, rank: number): FarmStep[] {
   const chain = chainOf(p);
   const capital = capitalFor(p);
   const hold = holdDaysFor(age);
   const growth = p.change_7d ?? 0;
+  const chainCount = p.chains.length;
+  const second = secondChainOf(p);
   const steps: FarmStep[] = [
     {
       text: `Use a fresh wallet that holds only the funds you plan to farm, and keep its seed phrase offline.`,
@@ -478,23 +583,40 @@ export function farmSteps(p: SnapshotProtocol, age: number | null): FarmStep[] {
       time: '5 minutes a week',
     });
   }
+  const holdText =
+    chainCount > 1
+      ? `Hold the position for at least ${hold} days across the ${chainCount} chains ${p.name} runs on, so the activity is counted in more than one snapshot and on more than one chain.`
+      : `Hold the position for at least ${hold} days on ${chain} so the activity is counted in more than one snapshot.`;
   steps.push(
     {
-      text: `Hold the position for at least ${hold} days so the activity is counted in more than one snapshot.`,
+      text: holdText,
       cost: `the $${capital} stays in the position`,
       time: `${hold} days`,
     },
     {
-      text: `Before you withdraw, open the protocol's own points or rewards page and claim only from the link it publishes.`,
+      text: `Before you withdraw, open ${p.name}'s own points or rewards page on ${chain} and claim only from the link it publishes.`,
       cost: 'no fee to check, and never pay to claim',
       time: '10 minutes',
     },
     {
-      text: `Write the wallet, the dates and every transaction in a farm log so you can repeat the position or unwind it.`,
+      text: `Write the wallet, the dates and every transaction in a farm log, and note that ${p.name} was ranked #${rank} on the radar when you started, so you can repeat the position or unwind it.`,
       cost: 'nothing but the log',
       time: '5 minutes',
     },
   );
+  if (second !== null) {
+    steps.push({
+      text: `Use ${p.name} on ${second} with $25 as well, so the farm spans two chains and a single network outage does not end it.`,
+      cost: '$25 of capital and about $3 of gas',
+      time: '15 minutes',
+    });
+  } else {
+    steps.push({
+      text: `Watch ${p.name}'s category (${p.category ?? 'Other'}) for a second protocol to farm alongside it, so the position is not a single bet.`,
+      cost: 'no fee to check',
+      time: '10 minutes a week',
+    });
+  }
   return steps;
 }
 
@@ -539,7 +661,7 @@ export function radarRow(row: BoardRow): RadarRow {
 export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): { board: BoardRow[]; radar: RadarData } {
   const board = buildBoard(snapshot, model);
   const live = liveRows(snapshot);
-  const { byCategory, marketMedian } = categoryMultiples(snapshot, model);
+  const { byCategory, marketMedian } = categoryStats(snapshot, model);
   const early = board.filter((r) => !snapshot.watchlist.includes(r.slug)).length;
   const multiplesList = [...byCategory.values()].sort((a, b) => b.multiple - a.multiple || a.category.localeCompare(b.category));
   const radar: RadarData = {

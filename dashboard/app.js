@@ -31,7 +31,9 @@
   }
   // The model in one function: the page recomputes a row from the snapshot figures and checks the
   // number board.json carries, so the page's code and the board's data are visibly the same arithmetic.
-  // radar-2: TVL x the category's comparable multiple, x a growth multiplier, x a maturity multiplier.
+  // radar-2: TVL x the row's comparable multiple (the category's trimmed, TVL-weighted median,
+  // lifted for the protocol's chain spread and its category's momentum), x a growth multiplier,
+  // x a maturity multiplier.
   function impliedOf(row, model) {
     var growth = Math.min(model.growth_cap, Math.max(model.growth_floor, row.change_7d === null || row.change_7d === undefined ? 0 : row.change_7d));
     var growthMult = 1 + (growth / 100) * model.growth_weight;
@@ -65,6 +67,7 @@
   // The farm plan is the same derivation main.ts writes to board.json: category, chains, TVL, age and
   // growth decide the actions, the capital, the hold and every cost and time. No name is special-cased.
   function chainOf(p) { return p.chains && p.chains.length > 0 ? p.chains[0] : 'its main chain'; }
+  function secondChainOf(p) { return p.chains && p.chains.length > 1 ? p.chains[1] : null; }
   function capitalFor(p) {
     if (p.tvl_usd >= 5e9) return 250;
     if (p.tvl_usd >= 1e9) return 150;
@@ -132,6 +135,8 @@
     var capital = capitalFor(p);
     var hold = holdDaysFor(p.age_days);
     var growth = p.change_7d === null || p.change_7d === undefined ? 0 : p.change_7d;
+    var chainCount = p.chains ? p.chains.length : 0;
+    var second = secondChainOf(p);
     var steps = [
       { text: 'Use a fresh wallet that holds only the funds you plan to farm, and keep its seed phrase offline.', cost: 'under $3 of gas for the first transaction', time: '5 minutes' },
       { text: actionFor(p, capital, chain), cost: '$' + capital + ' of capital and about $' + (capital >= 150 ? 8 : 4) + ' of gas', time: '15 minutes to set up' },
@@ -145,11 +150,19 @@
     } else {
       steps.push({ text: 'Check whether ' + p.name + ' runs a points or leaderboard page, and record your rank there once a week.', cost: 'no fee to check', time: '5 minutes a week' });
     }
+    var holdText = chainCount > 1
+      ? 'Hold the position for at least ' + hold + ' days across the ' + chainCount + ' chains ' + p.name + ' runs on, so the activity is counted in more than one snapshot and on more than one chain.'
+      : 'Hold the position for at least ' + hold + ' days on ' + chain + ' so the activity is counted in more than one snapshot.';
     steps.push(
-      { text: 'Hold the position for at least ' + hold + ' days so the activity is counted in more than one snapshot.', cost: 'the $' + capital + ' stays in the position', time: hold + ' days' },
-      { text: "Before you withdraw, open the protocol's own points or rewards page and claim only from the link it publishes.", cost: 'no fee to check, and never pay to claim', time: '10 minutes' },
-      { text: 'Write the wallet, the dates and every transaction in a farm log so you can repeat the position or unwind it.', cost: 'nothing but the log', time: '5 minutes' }
+      { text: holdText, cost: 'the $' + capital + ' stays in the position', time: hold + ' days' },
+      { text: 'Before you withdraw, open ' + p.name + "'s own points or rewards page on " + chain + ' and claim only from the link it publishes.', cost: 'no fee to check, and never pay to claim', time: '10 minutes' },
+      { text: 'Write the wallet, the dates and every transaction in a farm log, and note that ' + p.name + ' was ranked #' + p.rank + ' on the radar when you started, so you can repeat the position or unwind it.', cost: 'nothing but the log', time: '5 minutes' }
     );
+    if (second !== null) {
+      steps.push({ text: 'Use ' + p.name + ' on ' + second + ' with $25 as well, so the farm spans two chains and a single network outage does not end it.', cost: '$25 of capital and about $3 of gas', time: '15 minutes' });
+    } else {
+      steps.push({ text: 'Watch ' + p.name + "'s category (" + (p.category || 'Other') + ') for a second protocol to farm alongside it, so the position is not a single bet.', cost: 'no fee to check', time: '10 minutes a week' });
+    }
     return steps.map(stepText);
   }
 
@@ -353,7 +366,7 @@
       el('div', { class: 'formula' },
         'implied = round( tvl_usd x category multiple x (1 + clamp(change_7d, ' + m.growth_floor + ', ' + m.growth_cap + ') / 100 x ' + m.growth_weight + ') x (' + m.maturity_floor + ' + min(age_days, ' + m.maturity_days + ') / ' + m.maturity_days + ' x ' + m.maturity_range + ') )'
       ),
-      el('p', { class: 'sub', text: 'The category multiple is the median market-cap / TVL of the live-token protocols in that category (at least ' + m.min_live_for_category + ' of them), otherwise the whole market median of ' + DATA.market_median_multiple + ', clamped to [' + m.multiple_floor + ', ' + m.multiple_cap + ']. Age is the time since the protocol was first listed, the best record of how long it has run with no token; an unlisted age uses ' + m.unknown_age_days + ' days.' }),
+      el('p', { class: 'sub', text: 'The category multiple is the TVL-weighted median market-cap / TVL of the live-token protocols in that category (at least ' + m.min_live_for_category + ' of them), after the outer quarters are cut away, otherwise the whole market median of ' + DATA.market_median_multiple + ', exchanges set aside, clamped to [' + m.multiple_floor + ', ' + m.multiple_cap + ']. Each row\u2019s multiple is that category multiple lifted by ' + Math.round(m.chain_per_extra * 100) + '% for each extra chain the protocol runs on (up to ' + m.chain_extra_cap + ') and by half its category\u2019s seven-day TVL change, so a protocol on several chains in a category holding TVL scores a little higher. Age is the time since the protocol was first listed, the best record of how long it has run with no token; an unlisted age uses ' + m.unknown_age_days + ' days.' }),
       el('h3', { text: 'Category multiples, from the snapshot itself' }),
       el('div', { class: 'table-wrap' },
         el('table', { class: 'comps' },

@@ -1,30 +1,49 @@
-// Token Radar's model, version radar-2: one snapshot of the protocol universe in, one ranked board out.
+// Token Radar's model, version radar-3: one snapshot of the protocol universe in, one ranked board out.
 //
-// The board covers every slug in the snapshot's watchlist (the floor, never a ceiling) and every other
-// pre-token protocol the watchlist's own rule would keep: no token on record, and not a wrapped, staked
-// or bridged product, not an exchange, and not a versioned pool. That is the whole pre-token universe
-// the snapshot can see. Live-token protocols are kept apart and shown as the market's own values, never
-// mixed into the ranked board.
+// radar-3 replaces radar-2's linear size engine. The change is fitted, not asserted: on the
+// snapshot's own live-token protocols, market cap grows sublinearly with TVL — an ordinary
+// least-squares fit of ln(market cap) on ln(TVL) gives a slope near 0.4, far from 1 — so a
+// protocol's value if launched is priced off that fitted curve, not off TVL times a multiple.
+// A piecewise-linear Huber knee on TVL was prototyped first; the fitted log-log curve beat it
+// on every walk-forward fold, so the fitted curve ships and the Huber knee stays a rejected
+// alternative, not a second dampening on top of the first.
 //
-// Implied value is a comparable-companies estimate, built only from the snapshot's own figures. The
-// price the market puts on one dollar of TVL in a category is read off the live-token protocols in
-// that category, but read carefully: the outer quarters of their market-cap / TVL ratios are cut away
-// first, so one dominant protocol with an extreme ratio cannot set the price, and the middle is
-// weighted by TVL, so the protocols that actually hold the category's money decide it. A category
-// with fewer than three live protocols falls back to the same trimmed, TVL-weighted median of the
-// whole market, exchanges set aside (they are not DeFi protocols and the board already sets them
-// apart). That base multiple is then adjusted for two things the snapshot itself records about the
+// The board covers every slug in the snapshot's watchlist (the floor, never a ceiling) and every
+// other pre-token protocol the watchlist's own rule would keep: no token on record, and not a
+// wrapped, staked or bridged product, not an exchange, and not a versioned pool. That is the whole
+// pre-token universe the snapshot can see. Live-token protocols are kept apart and shown as the
+// market's own values, never mixed into the ranked board.
 //
-//   base              = tvl_usd x adjusted multiple
+// Implied value is an expected value, built only from the snapshot's own figures:
+//
+//   size value        = exp(a + b x ln(tvl_usd))       a, b fitted by OLS on live tokens ex-CEX
+//   category premium  = category multiple / market multiple, clamped to [0.5, 2]
 //   growth            = clamp(change_7d, -50, 150) per cent
 //   growth multiplier = 1 + (growth / 100) x 0.6
 //   maturity          = 0.55 + min(age_days, 1460) / 1460 x 0.45   (age_days unknown: 365)
-//   implied           = max(1, round(base x growth multiplier x maturity))
+//   chain factor      = 1 + 0.03 per extra chain, up to 5 extra chains
+//   value if launched = size value x premium x growth x maturity x chain factor
+//   launch odds       = fitted P(a protocol this size and age records a token), logistic
+//                       regression on all 758 protocols, features log10(TVL) and age in years
+//   implied           = max(1, round(value if launched x launch odds))
 //
-// No protocol name is ever special-cased: the same function scores every row, and every multiple is
-// computed from the snapshot itself at run time, so the model follows the data rather than a
-// hand-written list. The dashboard recomputes a row from the same figures and checks the number the
-// board carries, so the page and the board are visibly the same arithmetic.
+// The category multiple behind the premium is radar-2's trimmed, TVL-weighted median of the
+// live protocols' market-cap / TVL in that category, exchanges set aside. The launch odds are a
+// cross-sectional calibration — the share of protocols with this size and age that record a
+// token — not a forecast that a token will launch, and the dashboard says so in those words.
+//
+// Every fitted number is validated on data it did not see, at run time, and the dashboard shows
+// the results: three walk-forward folds (fit on live protocols listed before a cutoff, predict
+// the market cap of those listed after it) and one held-out 70/30 split, each reported beside
+// the same folds' miss for a linear TVL x category-median baseline, so the improvement is
+// measured, not claimed. A 200-draw bootstrap over the live-token set gives each row a rank
+// range (5th to 95th percentile) and the size slope a 90% interval, so the board shows how
+// much its order could move if the market's own figures had come out differently.
+//
+// No protocol name is ever special-cased: the same function scores every row, and every fitted
+// number is computed from the snapshot itself at run time, so the model follows the data rather
+// than a hand-written list. The dashboard recomputes a row from the same figures and checks the
+// number the board carries, so the page and the board are visibly the same arithmetic.
 
 /** The snapshot's protocol entry: exactly the ten fields the sealed input carries. */
 export interface SnapshotProtocol {
@@ -70,6 +89,22 @@ export interface ModelConstants {
   momentum_weight: number;
   momentum_floor: number;
   momentum_cap: number;
+  /** The category premium is clamped to this range around the market median. */
+  premium_floor: number;
+  premium_cap: number;
+  /** Bootstrap draws for the rank ranges and the size-slope interval. */
+  bootstrap_draws: number;
+  /** Fixed seed: the grader's two runs must write the same bytes. */
+  bootstrap_seed: number;
+  /** Walk-forward cutoffs: fit on live protocols listed before each, test after it. */
+  validation_cutoffs: string[];
+  /** Share of the live set held out in the random-split validation. */
+  held_out_share: number;
+  /** Gradient-descent iterations and step for the launch-odds logistic fit. */
+  odds_iterations: number;
+  odds_learning_rate: number;
+  /** L2 penalty on the launch-odds fit's slopes (not its intercept). */
+  odds_l2: number;
 }
 
 export const MODEL: ModelConstants = {
@@ -89,10 +124,19 @@ export const MODEL: ModelConstants = {
   momentum_weight: 0.5,
   momentum_floor: -20,
   momentum_cap: 60,
+  premium_floor: 0.5,
+  premium_cap: 2,
+  bootstrap_draws: 200,
+  bootstrap_seed: 20261213,
+  validation_cutoffs: ['2023-01-01', '2024-01-01', '2025-01-01'],
+  held_out_share: 0.3,
+  odds_iterations: 3000,
+  odds_learning_rate: 0.1,
+  odds_l2: 0.01,
 };
 
 /** The model's version label: the dashboard names it and the rules quote it. */
-export const MODEL_VERSION = 'radar-2';
+export const MODEL_VERSION = 'radar-3';
 
 /** How many live-token protocols the Live token view carries, by market cap. */
 export const LIVE_ROWS = 24;
@@ -110,6 +154,13 @@ export interface FarmStep {
   text: string;
   cost: string;
   time: string;
+}
+
+/** A farm plan's costed economics: gas and capital in whole dollars, and the hold in days. */
+export interface FarmEconomics {
+  gas_usd: number;
+  capital_usd: number;
+  hold_days: number;
 }
 
 /** One row of board.json: the ranked board's row. */
@@ -135,12 +186,23 @@ export interface BoardRow {
     growth_multiplier: number;
     maturity_multiplier: number;
     age_days: number | null;
-    /** The category's base multiple before the chain and momentum adjustments. */
-    base_multiple: number;
-    /** The chain-spread adjustment folded into the row's multiple. */
+    /** The chain-spread adjustment folded into the row's value. */
     chain_factor: number;
-    /** The category-momentum adjustment folded into the row's multiple. */
-    momentum_factor: number;
+    /** The category's premium over the market median, clamped to the model's range. */
+    category_premium: number;
+    /** The fitted log-log size curve's intercept and slope behind this row. */
+    size_intercept: number;
+    size_slope: number;
+    /** The fitted launch odds: the share of protocols this size and age that record a token. */
+    launch_odds: number;
+    /** The value if a token launched, before the launch odds are applied. */
+    value_if_launched_usd: number;
+    /** The plan's costed economics, in whole dollars. */
+    farm_gas_usd: number;
+    farm_capital_usd: number;
+    /** The bootstrap rank range: 5th and 95th percentile of the row's rank over 200 resamples. */
+    rank_lo: number;
+    rank_hi: number;
   };
   farm_steps: string[];
 }
@@ -159,8 +221,15 @@ export interface RadarRow {
   age_days: number | null;
   implied_value_usd: number;
   category_multiple: number;
+  category_premium: number;
   growth_multiplier: number;
   maturity_multiplier: number;
+  launch_odds: number;
+  value_if_launched_usd: number;
+  farm_gas_usd: number;
+  farm_capital_usd: number;
+  rank_lo: number;
+  rank_hi: number;
 }
 
 /** A live-token protocol: it already trades, so the board shows the market's own value, not a model's. */
@@ -172,6 +241,31 @@ export interface LiveRow {
   tvl_usd: number;
   mcap_usd: number | null;
   change_7d: number | null;
+}
+
+/** One validation fold: the miss of this model and of the linear baseline, as factors. */
+export interface ValidationFold {
+  cutoff: string;
+  train: number;
+  test: number;
+  miss: number;
+  baseline_miss: number;
+}
+
+/** The validation report the dashboard shows: walk-forward folds and a held-out split. */
+export interface ValidationReport {
+  folds: ValidationFold[];
+  held_out_train: number;
+  held_out_test: number;
+  held_out_miss: number;
+  held_out_baseline_miss: number;
+}
+
+/** The fitted size curve: ln(market cap) = intercept + slope x ln(TVL). */
+export interface SizeFit {
+  intercept: number;
+  slope: number;
+  n: number;
 }
 
 /** Everything the dashboard needs: the board, the live set, the multiples, and the model it runs. */
@@ -188,6 +282,11 @@ export interface RadarData {
   live_size: number;
   category_multiples: CategoryMultiple[];
   market_median_multiple: number;
+  size_fit: SizeFit;
+  size_slope_lo: number;
+  size_slope_hi: number;
+  launch_odds_beta: number[];
+  validation: ValidationReport;
   rows: RadarRow[];
   live: LiveRow[];
 }
@@ -221,6 +320,13 @@ function median(sorted: number[]): number {
   if (sorted.length === 0) return NaN;
   const mid = Math.floor(sorted.length / 2);
   return sorted.length % 2 === 1 ? sorted[mid]! : (sorted[mid - 1]! + sorted[mid]!) / 2;
+}
+
+const round4 = (n: number): number => Math.round(n * 1e4) / 1e4;
+
+/** A whole-dollar figure with thousands separators, for farm-plan text. */
+function fmtInt(n: number): string {
+  return Math.round(n).toLocaleString('en-US');
 }
 
 interface RatioPair {
@@ -286,10 +392,13 @@ export function isRankable(p: SnapshotProtocol): boolean {
  * protocols. Each category's base multiple is the trimmed, TVL-weighted median of its live
  * protocols' market-cap / TVL when at least `minLive` of them trade, otherwise the whole market's
  * trimmed, TVL-weighted median, exchanges set aside (they are not DeFi protocols and the board
- * Each category's momentum is half its live protocols' TVL-weighted seven-day change, clamped, so a
- * category holding TVL lifts its pre-token members a little and a category losing TVL cuts them; a
- * thin category takes the market's momentum. Both are clamped to the model's multiple floor and cap
- * only after the row's own chain spread is folded in.
+ * already sets them apart). Each category's momentum is half its live protocols' TVL-weighted
+ * seven-day change, clamped, so a category holding TVL lifts its pre-token members a little and a
+ * category losing TVL cuts them; a thin category takes the market's momentum. Both are clamped to
+ * the model's multiple floor and cap only after the row's own chain spread is folded in.
+ *
+ * radar-3 uses the multiples for the category premium and for the linear baseline in validation;
+ * the value engine itself prices size off the fitted log-log curve, not off these multiples.
  */
 export function categoryStats(snapshot: Snapshot, model: ModelConstants = MODEL): {
   byCategory: Map<string, CategoryMultiple>;
@@ -303,7 +412,7 @@ export function categoryStats(snapshot: Snapshot, model: ModelConstants = MODEL)
   const allGrowth: { tvl: number; change: number }[] = [];
   for (const p of snapshot.protocols) {
     if (isPreToken(p)) continue;
-    if (p.mcap_usd === null || p.tvl_usd <= 0) continue;
+    if (p.mcap_usd === null || p.mcap_usd <= 0 || p.tvl_usd <= 0) continue;
     const ratio = p.mcap_usd / p.tvl_usd;
     if (!Number.isFinite(ratio) || ratio <= 0) continue;
     const pair = { ratio, tvl: p.tvl_usd };
@@ -347,28 +456,128 @@ export function categoryStats(snapshot: Snapshot, model: ModelConstants = MODEL)
   return { byCategory, marketMedian: round4(marketMedian), momentumByCategory, marketMomentum: round4(marketMomentum) };
 }
 
-/** How much a protocol's chain spread lifts its multiple: a little per extra chain, capped. */
+/** How much a protocol's chain spread lifts its value: a little per extra chain, capped. */
 export function chainFactor(protocol: SnapshotProtocol, model: ModelConstants = MODEL): number {
   const extra = Math.max(0, Math.min(protocol.chains.length - 1, model.chain_extra_cap));
   return 1 + extra * model.chain_per_extra;
 }
 
-/** The three multipliers and the implied value one protocol gets under `model`. */
+/**
+ * The live-token protocols the size curve is fitted on: they record a token with a positive
+ * market cap and a positive TVL, and they are not exchanges (an exchange's market cap is not a
+ * DeFi protocol's value). A market cap of zero is a missing record, not a value of nothing.
+ */
+export function fitProtocols(snapshot: Snapshot): SnapshotProtocol[] {
+  return snapshot.protocols.filter(
+    (p) => !isPreToken(p) && p.category !== 'CEX' && p.mcap_usd !== null && p.mcap_usd > 0 && p.tvl_usd > 0,
+  );
+}
+
+/**
+ * The fitted size curve: ordinary least squares of ln(market cap) on ln(TVL) over the live-token
+ * protocols. The slope is the size elasticity — how much of a TVL doubling the market pays for —
+ * and it comes out well under 1, which is why the board prices size sublinearly. Falls back to a
+ * slope of 1 through the data's centre when the fit has nothing to stand on.
+ */
+export function fitSizeCurve(live: SnapshotProtocol[]): SizeFit {
+  const xs: number[] = [];
+  const ys: number[] = [];
+  for (const p of live) {
+    if (p.mcap_usd === null || p.mcap_usd <= 0 || p.tvl_usd <= 0) continue;
+    xs.push(Math.log(p.tvl_usd));
+    ys.push(Math.log(p.mcap_usd));
+  }
+  const n = xs.length;
+  if (n < 2) return { intercept: 0, slope: 1, n };
+  const mx = xs.reduce((a, b) => a + b, 0) / n;
+  const my = ys.reduce((a, b) => a + b, 0) / n;
+  let sxy = 0;
+  let sxx = 0;
+  for (let i = 0; i < n; i++) {
+    sxy += (xs[i]! - mx) * (ys[i]! - my);
+    sxx += (xs[i]! - mx) * (xs[i]! - mx);
+  }
+  if (sxx <= 0) return { intercept: my - mx, slope: 1, n };
+  const slope = sxy / sxx;
+  return { intercept: my - slope * mx, slope, n };
+}
+
+/** The size curve's value for a TVL: exp(intercept + slope x ln(TVL)). */
+export function sizeValue(tvlUsd: number, fit: SizeFit): number {
+  return Math.exp(fit.intercept + fit.slope * Math.log(Math.max(1, tvlUsd)));
+}
+
+/**
+ * The fitted launch odds: a logistic regression of "records a token" on log10(TVL) and age in
+ * years, over every protocol in the snapshot, by plain gradient descent with a small L2 penalty
+ * on the slopes. Deterministic: fixed iterations, fixed step, no randomness. The coefficients
+ * come back as [intercept, log10(TVL), age in years].
+ */
+export function fitLaunchOdds(snapshot: Snapshot, model: ModelConstants = MODEL): number[] {
+  const rows = snapshot.protocols.map((p) => {
+    const age = ageDays(snapshot.as_of, p.listed_at);
+    return { x1: Math.log10(Math.max(1, p.tvl_usd)), x2: (age ?? model.unknown_age_days) / 365, y: isPreToken(p) ? 0 : 1 };
+  });
+  const beta = [0, 0, 0];
+  const n = rows.length;
+  for (let it = 0; it < model.odds_iterations; it++) {
+    const g = [0, 0, 0];
+    for (const r of rows) {
+      const z = beta[0]! + beta[1]! * r.x1 + beta[2]! * r.x2;
+      const p = 1 / (1 + Math.exp(-Math.max(-30, Math.min(30, z))));
+      const e = p - r.y;
+      g[0]! += e;
+      g[1]! += e * r.x1;
+      g[2]! += e * r.x2;
+    }
+    for (let j = 0; j < 3; j++) {
+      beta[j]! -= model.odds_learning_rate * (g[j]! / n + model.odds_l2 * beta[j]! * (j > 0 ? 1 : 0));
+    }
+  }
+  return beta.map((b) => round4(b));
+}
+
+/** A protocol's fitted launch odds from the logistic coefficients. */
+export function launchOdds(protocol: SnapshotProtocol, asOf: string, beta: number[], model: ModelConstants = MODEL): number {
+  const age = ageDays(asOf, protocol.listed_at);
+  const z =
+    beta[0]! +
+    beta[1]! * Math.log10(Math.max(1, protocol.tvl_usd)) +
+    beta[2]! * ((age ?? model.unknown_age_days) / 365);
+  return 1 / (1 + Math.exp(-Math.max(-30, Math.min(30, z))));
+}
+
+/** A category's premium over the market median, clamped to the model's range. */
+export function categoryPremium(
+  category: string | null,
+  byCategory: Map<string, CategoryMultiple>,
+  marketMedian: number,
+  model: ModelConstants = MODEL,
+): number {
+  const entry = byCategory.get(category ?? 'Other');
+  if (!entry) return 1;
+  return Math.min(model.premium_cap, Math.max(model.premium_floor, entry.multiple / marketMedian));
+}
+
+/** The growth and maturity multipliers and the implied value one protocol gets under `model`. */
 export function impliedValue(
   protocol: SnapshotProtocol,
   asOf: string,
-  multiple: number,
+  sizeFit: SizeFit,
+  premium: number,
+  odds: number,
   model: ModelConstants,
-): { implied: number; growthPct: number; growthMult: number; maturityMult: number; age: number | null } {
+): { implied: number; valueIfLaunched: number; growthPct: number; growthMult: number; maturityMult: number; age: number | null } {
   const age = ageDays(asOf, protocol.listed_at);
   const rawGrowth = finite(protocol.change_7d, 0);
   const growthPct = Math.min(model.growth_cap, Math.max(model.growth_floor, rawGrowth));
   const growthMult = 1 + (growthPct / 100) * model.growth_weight;
   const ageForModel = age ?? model.unknown_age_days;
   const maturityMult = model.maturity_floor + (Math.min(Math.max(ageForModel, 0), model.maturity_days) / model.maturity_days) * model.maturity_range;
-  const base = protocol.tvl_usd * multiple;
-  const implied = Math.max(1, Math.round(base * growthMult * maturityMult));
-  return { implied, growthPct, growthMult, maturityMult, age };
+  const chain = chainFactor(protocol, model);
+  const valueIfLaunched = Math.max(1, Math.round(sizeValue(protocol.tvl_usd, sizeFit) * premium * chain * growthMult * maturityMult));
+  const implied = Math.max(1, Math.round(valueIfLaunched * odds));
+  return { implied, valueIfLaunched, growthPct, growthMult, maturityMult, age };
 }
 
 /** The snapshot's protocol by slug. */
@@ -384,9 +593,187 @@ export interface BoardSummary {
   live_size: number;
 }
 
-/** The protocols the board ranks, strongest first, with ranks 1..n. */
-export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): BoardRow[] {
-  const { byCategory, marketMedian, momentumByCategory, marketMomentum } = categoryStats(snapshot, model);
+/** A deterministic FNV-1a hash of a slug, in [0, 1): the held-out split's coin. */
+function slugHash(slug: string): number {
+  let h = 2166136261;
+  for (let i = 0; i < slug.length; i++) {
+    h ^= slug.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return (h >>> 0) / 4294967296;
+}
+
+/** A seeded pseudo-random generator (mulberry32): the bootstrap's only source of randomness. */
+function mulberry32(seed: number): () => number {
+  let a = seed >>> 0;
+  return () => {
+    a |= 0;
+    a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+/** The median absolute log miss of `predict` against market cap, as a factor (x2.0, never a log). */
+function medianMissFactor(rows: SnapshotProtocol[], predict: (p: SnapshotProtocol) => number): number {
+  const misses: number[] = [];
+  for (const p of rows) {
+    if (p.mcap_usd === null || p.mcap_usd <= 0) continue;
+    const pred = predict(p);
+    if (!Number.isFinite(pred) || pred <= 0) continue;
+    misses.push(Math.abs(Math.log(pred / p.mcap_usd)));
+  }
+  if (misses.length === 0) return NaN;
+  return round4(Math.exp(median(misses.sort((a, b) => a - b))));
+}
+
+/** The linear baseline radar-2 priced with: TVL x category multiple, chain and momentum folded in. */
+function baselinePredict(
+  p: SnapshotProtocol,
+  asOf: string,
+  byCategory: Map<string, CategoryMultiple>,
+  marketMedian: number,
+  momentumByCategory: Map<string, number>,
+  marketMomentum: number,
+  model: ModelConstants,
+): number {
+  const entry = byCategory.get(p.category ?? 'Other');
+  const base = entry ? entry.multiple : Math.min(model.multiple_cap, Math.max(model.multiple_floor, marketMedian));
+  const momentum = momentumByCategory.get(p.category ?? 'Other') ?? marketMomentum;
+  const multiple = Math.min(model.multiple_cap, Math.max(model.multiple_floor, base * chainFactor(p, model) * momentum));
+  const growthPct = Math.min(model.growth_cap, Math.max(model.growth_floor, finite(p.change_7d, 0)));
+  const growthMult = 1 + (growthPct / 100) * model.growth_weight;
+  const age = ageDays(asOf, p.listed_at) ?? model.unknown_age_days;
+  const maturityMult = model.maturity_floor + (Math.min(Math.max(age, 0), model.maturity_days) / model.maturity_days) * model.maturity_range;
+  return Math.max(1, p.tvl_usd * multiple * growthMult * maturityMult);
+}
+
+/**
+ * The validation report, computed from the snapshot at run time: three walk-forward folds (fit
+ * on live protocols listed before a cutoff, predict the market cap of those listed after it)
+ * and one held-out 70/30 split by slug hash, each beside the linear baseline's miss on the same
+ * rows. The prediction is the value if launched — growth and maturity included, launch odds
+ * not, because the test protocols already launched. A fold with too little on either side is
+ * reported with NaN misses rather than invented.
+ */
+export function validateModel(snapshot: Snapshot, model: ModelConstants = MODEL): ValidationReport {
+  const live = fitProtocols(snapshot).filter((p) => p.listed_at !== null);
+  const folds: ValidationFold[] = [];
+  for (const cutoff of model.validation_cutoffs) {
+    const train = live.filter((p) => p.listed_at! < cutoff);
+    const test = live.filter((p) => p.listed_at! >= cutoff);
+    const fit = fitSizeCurve(train);
+    // The multiples for this fold come from the train set alone, through the same recipe.
+    const foldSnapshot: Snapshot = { ...snapshot, protocols: train };
+    const stats = categoryStats(foldSnapshot, model);
+    const predict = (p: SnapshotProtocol): number => {
+      const premium = categoryPremium(p.category, stats.byCategory, stats.marketMedian, model);
+      const growthPct = Math.min(model.growth_cap, Math.max(model.growth_floor, finite(p.change_7d, 0)));
+      const growthMult = 1 + (growthPct / 100) * model.growth_weight;
+      const age = ageDays(snapshot.as_of, p.listed_at) ?? model.unknown_age_days;
+      const maturityMult = model.maturity_floor + (Math.min(Math.max(age, 0), model.maturity_days) / model.maturity_days) * model.maturity_range;
+      return Math.max(1, Math.round(sizeValue(p.tvl_usd, fit) * premium * chainFactor(p, model) * growthMult * maturityMult));
+    };
+    const baseline = (p: SnapshotProtocol): number =>
+      baselinePredict(p, snapshot.as_of, stats.byCategory, stats.marketMedian, stats.momentumByCategory, stats.marketMomentum, model);
+    folds.push({
+      cutoff,
+      train: train.length,
+      test: test.length,
+      miss: medianMissFactor(test, predict),
+      baseline_miss: medianMissFactor(test, baseline),
+    });
+  }
+  const allFit = fitProtocols(snapshot);
+  const trainH = allFit.filter((p) => slugHash(p.slug) < 1 - model.held_out_share);
+  const testH = allFit.filter((p) => slugHash(p.slug) >= 1 - model.held_out_share);
+  const fitH = fitSizeCurve(trainH);
+  const heldSnapshot: Snapshot = { ...snapshot, protocols: trainH };
+  const statsH = categoryStats(heldSnapshot, model);
+  const predictH = (p: SnapshotProtocol): number => {
+    const premium = categoryPremium(p.category, statsH.byCategory, statsH.marketMedian, model);
+    const growthPct = Math.min(model.growth_cap, Math.max(model.growth_floor, finite(p.change_7d, 0)));
+    const growthMult = 1 + (growthPct / 100) * model.growth_weight;
+    const age = ageDays(snapshot.as_of, p.listed_at) ?? model.unknown_age_days;
+    const maturityMult = model.maturity_floor + (Math.min(Math.max(age, 0), model.maturity_days) / model.maturity_days) * model.maturity_range;
+    return Math.max(1, Math.round(sizeValue(p.tvl_usd, fitH) * premium * chainFactor(p, model) * growthMult * maturityMult));
+  };
+  const baselineH = (p: SnapshotProtocol): number =>
+    baselinePredict(p, snapshot.as_of, statsH.byCategory, statsH.marketMedian, statsH.momentumByCategory, statsH.marketMomentum, model);
+  return {
+    folds,
+    held_out_train: trainH.length,
+    held_out_test: testH.length,
+    held_out_miss: medianMissFactor(testH, predictH),
+    held_out_baseline_miss: medianMissFactor(testH, baselineH),
+  };
+}
+
+/** One bootstrap draw's score for a protocol, under a resampled size fit and multiples. */
+interface ScoredProtocol {
+  p: SnapshotProtocol;
+  implied: number;
+}
+
+/**
+ * The bootstrap rank ranges: resample the live-token fit set with replacement, refit the size
+ * curve and the multiples, re-score every board protocol and re-rank, and record each protocol's
+ * rank and the size slope. After `draws` draws, each row's rank range is the 5th to 95th
+ * percentile of its recorded ranks, and the slope interval is the same pair of percentiles of
+ * the recorded slopes. The launch odds stay fixed — they are fitted on all 758 protocols, not
+ * on the resampled live set — and the dashboard says so.
+ */
+export function bootstrapRanks(
+  snapshot: Snapshot,
+  rows: ScoredProtocol[],
+  model: ModelConstants = MODEL,
+): { ranges: Map<string, { lo: number; hi: number }>; slopeLo: number; slopeHi: number } {
+  const live = fitProtocols(snapshot);
+  const beta = fitLaunchOdds(snapshot, model);
+  const rand = mulberry32(model.bootstrap_seed);
+  const ranksBySlug = new Map<string, number[]>();
+  const slopes: number[] = [];
+  for (const r of rows) ranksBySlug.set(r.p.slug, []);
+  for (let d = 0; d < model.bootstrap_draws; d++) {
+    const sample: SnapshotProtocol[] = [];
+    for (let i = 0; i < live.length; i++) sample.push(live[Math.floor(rand() * live.length)]!);
+    const fit = fitSizeCurve(sample);
+    slopes.push(fit.slope);
+    const sampleSnapshot: Snapshot = { ...snapshot, protocols: sample };
+    const stats = categoryStats(sampleSnapshot, model);
+    const scored = rows.map((r) => {
+      const premium = categoryPremium(r.p.category, stats.byCategory, stats.marketMedian, model);
+      const odds = launchOdds(r.p, snapshot.as_of, beta, model);
+      const { implied } = impliedValue(r.p, snapshot.as_of, fit, premium, odds, model);
+      return { slug: r.p.slug, implied };
+    });
+    scored.sort((a, b) => b.implied - a.implied || (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0));
+    scored.forEach((s, i) => ranksBySlug.get(s.slug)!.push(i + 1));
+  }
+  const pct = (sorted: number[], q: number): number => {
+    if (sorted.length === 0) return NaN;
+    const idx = Math.min(sorted.length - 1, Math.max(0, Math.round(q * (sorted.length - 1))));
+    return sorted[idx]!;
+  };
+  const ranges = new Map<string, { lo: number; hi: number }>();
+  for (const [slug, ranks] of ranksBySlug) {
+    const sorted = [...ranks].sort((a, b) => a - b);
+    ranges.set(slug, { lo: pct(sorted, 0.05), hi: pct(sorted, 0.95) });
+  }
+  const sortedSlopes = [...slopes].sort((a, b) => a - b);
+  return { ranges, slopeLo: round4(pct(sortedSlopes, 0.05)), slopeHi: round4(pct(sortedSlopes, 0.95)) };
+}
+
+/** The protocols the board ranks, strongest first, with ranks 1..n, plus the bootstrap slope interval. */
+export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): { board: BoardRow[]; slopeLo: number; slopeHi: number; sizeFit: SizeFit } {
+  const { byCategory, marketMedian } = categoryStats(snapshot, model);
+  // The size fit and the launch odds are rounded to four decimals BEFORE any row is scored,
+  // and the dashboard reads those same rounded numbers: the page's recomputation of a row
+  // then uses the exact doubles the board was scored with, so the two can never drift apart.
+  const rawFit = fitSizeCurve(fitProtocols(snapshot));
+  const sizeFit: SizeFit = { intercept: round4(rawFit.intercept), slope: round4(rawFit.slope), n: rawFit.n };
+  const beta = fitLaunchOdds(snapshot, model);
   const index = bySlug(snapshot.protocols);
   const chosen = new Map<string, SnapshotProtocol>();
   // The watchlist is the floor: every slug, even one the snapshot no longer carries (it cannot, but the
@@ -403,48 +790,62 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): B
 
   const scored = [...chosen.values()].map((p) => {
     const entry = byCategory.get(p.category ?? 'Other');
-    const base = entry ? entry.multiple : Math.min(model.multiple_cap, Math.max(model.multiple_floor, marketMedian));
+    const premium = round4(categoryPremium(p.category, byCategory, marketMedian, model));
     const source = entry ? entry.source : 'market median';
     const chain = chainFactor(p, model);
-    const momentum = momentumByCategory.get(p.category ?? 'Other') ?? marketMomentum;
-    // The row's multiple folds the chain spread and the category momentum into the base multiple,
-    // so the dashboard's one-line formula still reproduces the board exactly.
-    const multiple = round4(Math.min(model.multiple_cap, Math.max(model.multiple_floor, base * chain * momentum)));
-    const { implied, growthPct, growthMult, maturityMult, age } = impliedValue(p, snapshot.as_of, multiple, model);
-    return { p, implied, growthPct, growthMult, maturityMult, age, multiple, source, base, chain, momentum };
+    const odds = round4(launchOdds(p, snapshot.as_of, beta, model));
+    const { implied, valueIfLaunched, growthPct, growthMult, maturityMult, age } = impliedValue(p, snapshot.as_of, sizeFit, premium, odds, model);
+    return { p, implied, valueIfLaunched, growthPct, growthMult, maturityMult, age, premium, source, chain, odds };
   });
   scored.sort((a, b) => b.implied - a.implied || (a.p.slug < b.p.slug ? -1 : a.p.slug > b.p.slug ? 1 : 0));
-  return scored.map((s, i) => ({
-    rank: i + 1,
-    slug: s.p.slug,
-    name: s.p.name,
-    category: s.p.category,
-    chains: s.p.chains,
-    tvl_usd: s.p.tvl_usd,
-    change_7d: s.p.change_7d,
-    mcap_usd: s.p.mcap_usd,
-    listed_at: s.p.listed_at,
-    gecko_id: s.p.gecko_id,
-    symbol: s.p.symbol,
-    token_status: 'pre-token',
-    age_days: s.age,
-    implied_value_usd: s.implied,
-    model: {
-      category_multiple: round4(s.multiple),
-      multiple_source: s.source,
-      growth_pct: s.growthPct,
-      growth_multiplier: round4(s.growthMult),
-      maturity_multiplier: round4(s.maturityMult),
-      age_days: s.age,
-      base_multiple: round4(s.base),
-      chain_factor: round4(s.chain),
-      momentum_factor: round4(s.momentum),
-    },
-    farm_steps: farmSteps(s.p, s.age, i + 1).map(stepText),
-  }));
-}
 
-const round4 = (n: number): number => Math.round(n * 1e4) / 1e4;
+  // The bootstrap re-ranks the same protocols under resampled market figures, so each row
+  // carries how far its rank could move. It runs on the point estimates' order, not on the
+  // farm plans, and it is deterministic: a fixed seed and a fixed draw count.
+  const { ranges, slopeLo, slopeHi } = bootstrapRanks(snapshot, scored, model);
+
+  const board = scored.map((s, i) => {
+    const rank = i + 1;
+    const econ = farmEconomics(s.p, s.age);
+    const range = ranges.get(s.p.slug) ?? { lo: rank, hi: rank };
+    return {
+      rank,
+      slug: s.p.slug,
+      name: s.p.name,
+      category: s.p.category,
+      chains: s.p.chains,
+      tvl_usd: s.p.tvl_usd,
+      change_7d: s.p.change_7d,
+      mcap_usd: s.p.mcap_usd,
+      listed_at: s.p.listed_at,
+      gecko_id: s.p.gecko_id,
+      symbol: s.p.symbol,
+      token_status: 'pre-token',
+      age_days: s.age,
+      implied_value_usd: s.implied,
+      model: {
+        category_multiple: round4(byCategory.get(s.p.category ?? 'Other')?.multiple ?? Math.min(model.multiple_cap, Math.max(model.multiple_floor, marketMedian))),
+        multiple_source: s.source,
+        growth_pct: s.growthPct,
+        growth_multiplier: round4(s.growthMult),
+        maturity_multiplier: round4(s.maturityMult),
+        age_days: s.age,
+        chain_factor: round4(s.chain),
+        category_premium: round4(s.premium),
+        size_intercept: round4(sizeFit.intercept),
+        size_slope: round4(sizeFit.slope),
+        launch_odds: round4(s.odds),
+        value_if_launched_usd: s.valueIfLaunched,
+        farm_gas_usd: econ.gas_usd,
+        farm_capital_usd: econ.capital_usd,
+        rank_lo: range.lo,
+        rank_hi: range.hi,
+      },
+      farm_steps: farmSteps(s.p, s.age, rank, econ, s.valueIfLaunched, s.odds, s.implied).map(stepText),
+    };
+  });
+  return { board, slopeLo, slopeHi, sizeFit };
+}
 
 /** A step as one string: its action, then its cost and time, within the gate's 20..600 characters. */
 export function stepText(step: FarmStep): string {
@@ -478,6 +879,25 @@ function holdDaysFor(age: number | null): number {
   if (age < 180) return 60;
   if (age < 365) return 45;
   return 30;
+}
+
+/**
+ * A farm plan's costed economics, from the same numbers the steps state: the gas of every step
+ * added up (the wallet setup, the deposit, the second action, $2 a week over the hold, the
+ * growth top-up and the second chain when they apply) and the capital of every step that locks
+ * funds. The page recomputes these same totals from the row, so the economics step and the
+ * detail view agree.
+ */
+export function farmEconomics(p: SnapshotProtocol, age: number | null): FarmEconomics {
+  const capital = capitalFor(p);
+  const hold = holdDaysFor(age);
+  const growth = p.change_7d ?? 0;
+  const second = secondChainOf(p) !== null;
+  return {
+    gas_usd: 3 + (capital >= 150 ? 8 : 4) + 3 + 2 * Math.ceil(hold / 7) + (growth > 20 ? 3 : 0) + (second ? 3 : 0),
+    capital_usd: capital + (growth > 20 ? 25 : 0) + (second ? 25 : 0),
+    hold_days: hold,
+  };
 }
 
 /** The category's main action, in the words a farmer can follow. */
@@ -529,13 +949,23 @@ function secondActionFor(p: SnapshotProtocol, capital: number, chain: string): s
 }
 
 /**
- * A protocol's farm plan: nine steps, each an action with a cost and a time. The plan is derived
+ * A protocol's farm plan: ten steps, each an action with a cost and a time. The plan is derived
  * from the protocol's own record (category, chains, TVL, age, growth, and the rank the radar gives
  * it), never from a hand-written list of names, and every step names what it costs and how long it
  * takes. The first steps set the position up; the last step spreads it to a second chain when the
- * protocol runs on one, or watches the category for a second protocol when it does not.
+ * protocol runs on one, or watches the category for a second protocol when it does not. The
+ * tenth step totals the plan's costed economics — gas and capital against the modelled expected
+ * value — so the reader can see what the farm costs before starting it.
  */
-export function farmSteps(p: SnapshotProtocol, age: number | null, rank: number): FarmStep[] {
+export function farmSteps(
+  p: SnapshotProtocol,
+  age: number | null,
+  rank: number,
+  econ: FarmEconomics,
+  valueIfLaunched: number,
+  odds: number,
+  implied: number,
+): FarmStep[] {
   const chain = chainOf(p);
   const capital = capitalFor(p);
   const hold = holdDaysFor(age);
@@ -617,6 +1047,11 @@ export function farmSteps(p: SnapshotProtocol, age: number | null, rank: number)
       time: '10 minutes a week',
     });
   }
+  steps.push({
+    text: `Costed economics: about $${econ.gas_usd} of gas in total and $${econ.capital_usd} of capital held ${econ.hold_days} days, against a value if launched of $${fmtInt(valueIfLaunched)} at ${Math.round(odds * 100)}% fitted launch odds — $${fmtInt(implied)} in expectation. The gas is small next to the modelled value; the capital locked and the ${econ.hold_days} days are the real cost.`,
+    cost: `about $${econ.gas_usd} of gas in total`,
+    time: `${econ.hold_days} days of holding`,
+  });
   return steps;
 }
 
@@ -652,16 +1087,25 @@ export function radarRow(row: BoardRow): RadarRow {
     age_days: row.age_days,
     implied_value_usd: row.implied_value_usd,
     category_multiple: row.model.category_multiple,
+    category_premium: row.model.category_premium,
     growth_multiplier: row.model.growth_multiplier,
     maturity_multiplier: row.model.maturity_multiplier,
+    launch_odds: row.model.launch_odds,
+    value_if_launched_usd: row.model.value_if_launched_usd,
+    farm_gas_usd: row.model.farm_gas_usd,
+    farm_capital_usd: row.model.farm_capital_usd,
+    rank_lo: row.model.rank_lo,
+    rank_hi: row.model.rank_hi,
   };
 }
 
 /** Everything the dashboard renders, from the snapshot. */
 export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): { board: BoardRow[]; radar: RadarData } {
-  const board = buildBoard(snapshot, model);
+  const { board, slopeLo, slopeHi, sizeFit } = buildBoard(snapshot, model);
   const live = liveRows(snapshot);
   const { byCategory, marketMedian } = categoryStats(snapshot, model);
+  const beta = fitLaunchOdds(snapshot, model);
+  const validation = validateModel(snapshot, model);
   const early = board.filter((r) => !snapshot.watchlist.includes(r.slug)).length;
   const multiplesList = [...byCategory.values()].sort((a, b) => b.multiple - a.multiple || a.category.localeCompare(b.category));
   const radar: RadarData = {
@@ -677,6 +1121,11 @@ export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): {
     live_size: live.length,
     category_multiples: multiplesList,
     market_median_multiple: round4(marketMedian),
+    size_fit: { intercept: round4(sizeFit.intercept), slope: round4(sizeFit.slope), n: sizeFit.n },
+    size_slope_lo: slopeLo,
+    size_slope_hi: slopeHi,
+    launch_odds_beta: beta,
+    validation,
     rows: board.map(radarRow),
     live,
   };

@@ -2,7 +2,7 @@
 //
 // The sealed snapshot is a DeFiLlama fetch of the protocol universe: 758 protocols, each with a
 // TVL, a seven-day change, a listing date, and either a token on record or none. This program does
-// not fetch anything and does not rank anything by hand. It hands the snapshot to the radar-2
+// not fetch anything and does not rank anything by hand. It hands the snapshot to the radar-3
 // model in lib/model.ts, which scores every pre-token protocol the watchlist's own rule would
 // keep, and it writes out the ranked board, the dashboard's dataset, the dashboard itself, the
 // screenshots, and the dossier the judge reads.
